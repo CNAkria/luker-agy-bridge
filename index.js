@@ -1,9 +1,11 @@
 // ============================================================================
-// Luker × AGY Bridge Extension v1.0.0
+// Luker × AGY Bridge Extension v1.1.0
 // - Dual-endpoint auto-failover (LAN Wi-Fi primary + Remote Tailscale/Mesh backup)
+// - One-click Sigea latest package pull (binary HTTP stream + auto import)
+// - One-click PC Sigea rebuild & pull + Phone -> PC st_capsule_v1 pack & upload
 // - Real-time Console / Unhandled Rejection / API Failure telemetry -> PC AGY
 // - Safe SillyTavern / Luker RPC handlers (runtime inspect, eval, chats pull/save,
-//   character & worldbook push, ST API passthrough)
+//   character & worldbook push, Sigea fast pull, capsule upload, ST API passthrough)
 // - Reserved Phase-2 Cloud Library channel health check (/api/cloud/health)
 // - Mobile-first bottom/center <dialog> drawer with 1-paste pairing code setup
 // ============================================================================
@@ -11,6 +13,11 @@
 import {
   LUKER_MAX_SAFE_CHAT_BYTES,
   utf8ByteLength,
+  formatBytes,
+  formatShortDateTime,
+  extractLeadingPrefix,
+  findInstalledSigeaCards,
+  uint8ArrayToBase64,
   normalizeBaseUrl,
   toWebSocketUrl,
   parsePairingCode,
@@ -20,7 +27,7 @@ import {
 } from './bridge-core.js';
 
 const MODULE_NAME = 'luker_agy_bridge';
-const EXT_VERSION = '1.0.0';
+const EXT_VERSION = '1.1.0';
 const LS_CFG_KEY = 'luker_agy_bridge_cfg_v1';
 const LS_CLIENT_ID_KEY = 'luker_agy_bridge_client_id_v1';
 const MAX_LOCAL_LOGS = 250;
@@ -53,6 +60,24 @@ let activeHttpUrl = '';
 let activeLatencyMs = 0;
 let lastConnError = '';
 let charlibStatus = { online: false, totalCards: null };
+
+let sigeaStatus = null;
+let sigeaStatusError = '';
+let sigeaBusy = false;
+let sigeaBusyKind = ''; // '' | 'pull' | 'build-pull' | 'upload'
+let pendingDuplicateConfirmPrefix = '';
+let pendingDuplicateConfirmTimer = null;
+let uploadIncludeChats = true;
+let uploadSelectedAvatar = '';
+let sigeaProgress = {
+  visible: false,
+  pct: 0,
+  text: '',
+  tone: 'info', // 'info' | 'ok' | 'warn' | 'err'
+  importedAvatar: '',
+  importedName: '',
+  importedChid: -1,
+};
 
 const logRing = [];
 const activityRing = [];
@@ -370,6 +395,798 @@ function base64ToUint8Array(b64) {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+// ============================================================================
+// Sigea Bidirectional Sync Engine (Pull Latest / PC Rebuild+Pull / Capsule Upload)
+// ============================================================================
+function setSigeaProgress(patch = {}) {
+  sigeaProgress = {
+    ...sigeaProgress,
+    ...patch,
+  };
+  refreshUiState();
+}
+
+function clearDuplicateConfirm() {
+  pendingDuplicateConfirmPrefix = '';
+  if (pendingDuplicateConfirmTimer) {
+    clearTimeout(pendingDuplicateConfirmTimer);
+    pendingDuplicateConfirmTimer = null;
+  }
+}
+
+async function ensureBridgeHttpReady() {
+  const settings = getSettings();
+  if (!settings.token) {
+    throw new Error('未配置桥接 Token，请先粘贴配对码');
+  }
+  if (activeHttpUrl) {
+    return { baseUrl: activeHttpUrl, token: settings.token };
+  }
+  if (!settings.lanUrl && !settings.remoteUrl) {
+    throw new Error('未配置电脑端桥接地址，请先粘贴配对码');
+  }
+  const fetcher = origWindowFetch || window.fetch.bind(window);
+  const picked = await selectBestEndpoint(settings, fetcher);
+  if (!picked.ok) {
+    throw new Error(picked.error || '无法连接到电脑桥接服务');
+  }
+  activeHttpUrl = picked.url;
+  activeRouteKind = picked.routeKind;
+  return { baseUrl: activeHttpUrl, token: settings.token };
+}
+
+async function fetchSigeaStatus({ silent = true } = {}) {
+  try {
+    const { baseUrl, token } = await ensureBridgeHttpReady();
+    const fetcher = origWindowFetch || window.fetch.bind(window);
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
+    try {
+      const resp = await fetcher(`${baseUrl}/api/sigea/status`, {
+        method: 'GET',
+        headers: { 'X-Bridge-Token': token },
+        cache: 'no-store',
+        signal: ctrl?.signal,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) {
+        const msg = resp.status === 404
+          ? '电脑端桥接守护进程版本较旧（需重启至 v1.1.0+）'
+          : (data.error || `HTTP ${resp.status}`);
+        throw new Error(msg);
+      }
+      sigeaStatus = data;
+      sigeaStatusError = '';
+      refreshUiState();
+      return data;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  } catch (err) {
+    sigeaStatusError = err?.name === 'AbortError' ? '读取电脑 Sigea 状态超时' : (err?.message || String(err));
+    refreshUiState();
+    if (!silent) throw err;
+    return null;
+  }
+}
+
+async function downloadBinaryWithProgress(url, headers, onProgress) {
+  const fetcher = origWindowFetch || window.fetch.bind(window);
+  const resp = await fetcher(url, { method: 'GET', headers, cache: 'no-store' });
+  if (!resp.ok) {
+    let errText = '';
+    try {
+      const j = await resp.json();
+      errText = j?.error || '';
+    } catch {
+      errText = await resp.text().catch(() => '');
+    }
+    throw new Error(errText || `下载失败 (HTTP ${resp.status})`);
+  }
+
+  const totalBytes = Number(resp.headers.get('content-length') || resp.headers.get('x-sigea-size') || 0);
+  let headerName = resp.headers.get('x-sigea-filename') || '';
+  try {
+    if (headerName) headerName = decodeURIComponent(headerName);
+  } catch {}
+  let headerPrefix = resp.headers.get('x-sigea-prefix') || '';
+  try {
+    if (headerPrefix) headerPrefix = decodeURIComponent(headerPrefix);
+  } catch {}
+
+  let bytes;
+  if (resp.body && typeof resp.body.getReader === 'function') {
+    const reader = resp.body.getReader();
+    const chunks = [];
+    let received = 0;
+    let lastEmit = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        chunks.push(value);
+        received += value.byteLength;
+        const now = Date.now();
+        if (now - lastEmit >= 110 || (totalBytes > 0 && received >= totalBytes)) {
+          lastEmit = now;
+          onProgress?.(received, totalBytes);
+        }
+      }
+    }
+    onProgress?.(received, totalBytes || received);
+    bytes = new Uint8Array(received);
+    let offset = 0;
+    for (const c of chunks) {
+      bytes.set(c, offset);
+      offset += c.byteLength;
+    }
+  } else {
+    const ab = await resp.arrayBuffer();
+    bytes = new Uint8Array(ab);
+    onProgress?.(bytes.byteLength, bytes.byteLength);
+  }
+
+  return {
+    bytes,
+    fileName: headerName,
+    prefix: headerPrefix,
+    totalBytes: totalBytes || bytes.byteLength,
+  };
+}
+
+async function importDownloadedCardBytes(bytes, fileName, { autoSelect = false } = {}) {
+  const ctx = getCtx();
+  const ext = fileName.toLowerCase().endsWith('.charx') ? 'charx' : 'png';
+  const mime = ext === 'charx' ? 'application/zip' : 'image/png';
+  const fd = new FormData();
+  fd.append('avatar', new Blob([bytes], { type: mime }), fileName);
+  fd.append('file_type', ext);
+
+  const fetcher = origWindowFetch || window.fetch.bind(window);
+  const resp = await fetcher('/api/characters/import', {
+    method: 'POST',
+    headers: getStHeaders(false),
+    body: fd,
+  });
+  const text = await resp.text();
+  if (!resp.ok) {
+    throw new Error(`/api/characters/import failed (HTTP ${resp.status}): ${text.slice(0, 300)}`);
+  }
+
+  let parsed = null;
+  try { parsed = JSON.parse(text); } catch {}
+  const rawFileName = String(parsed?.file_name || '');
+  const importedAvatar = rawFileName
+    ? (/\.(?:png|webp|jpe?g|gif)$/i.test(rawFileName) ? rawFileName : `${rawFileName}.png`)
+    : '';
+  const targetStem = rawFileName.replace(/\.(?:png|webp|jpe?g|gif)$/i, '');
+
+  try {
+    await ctx?.getCharacters?.();
+  } catch {}
+
+  const freshChars = getCtx()?.characters || [];
+  const newChid = importedAvatar
+    ? freshChars.findIndex((c) => {
+        if (!c?.avatar) return false;
+        return (
+          c.avatar === importedAvatar ||
+          c.avatar === rawFileName ||
+          String(c.avatar).replace(/\.(?:png|webp|jpe?g|gif)$/i, '') === targetStem
+        );
+      })
+    : -1;
+  const matchedChar = newChid >= 0 ? freshChars[newChid] : null;
+
+  if (autoSelect && newChid >= 0 && typeof getCtx()?.selectCharacterById === 'function') {
+    try {
+      await getCtx().selectCharacterById(String(newChid));
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    fileName,
+    importedAvatar: matchedChar?.avatar || importedAvatar,
+    characterName: matchedChar?.name || targetStem || fileName,
+    characterId: newChid,
+    capsulePackerActive: Boolean(globalThis.__ST_CAPSULE_PACKER_V2_ACTIVE__),
+    response: parsed ?? text,
+  };
+}
+
+async function pullLatestSigeaPackage({
+  format = 'charx',
+  fileName = '',
+  autoSelect = false,
+  skipDuplicateGuard = false,
+  _chained = false,
+} = {}) {
+  if (sigeaBusy && !_chained) {
+    throw new Error('当前有正在进行的 Sigea 同步任务，请稍候');
+  }
+  const startedAt = Date.now();
+  if (!_chained) {
+    sigeaBusy = true;
+    sigeaBusyKind = 'pull';
+  }
+  try {
+    const { baseUrl, token } = await ensureBridgeHttpReady();
+    if (!sigeaStatus && !fileName) {
+      setSigeaProgress({ visible: true, pct: 4, text: '正在检查电脑最新 Sigea 包信息…', tone: 'info', importedAvatar: '', importedName: '', importedChid: -1 });
+      await fetchSigeaStatus({ silent: true });
+    }
+
+    const latestMeta = format === 'png' ? sigeaStatus?.latestPng : sigeaStatus?.latestCharx;
+    const expectedPrefix = latestMeta?.prefix || extractLeadingPrefix(fileName);
+    if (!skipDuplicateGuard && expectedPrefix) {
+      const installed = findInstalledSigeaCards(getCtx()?.characters || []);
+      const alreadyHas = installed.some((c) => c.prefix === expectedPrefix);
+      if (alreadyHas && pendingDuplicateConfirmPrefix !== expectedPrefix) {
+        pendingDuplicateConfirmPrefix = expectedPrefix;
+        if (pendingDuplicateConfirmTimer) clearTimeout(pendingDuplicateConfirmTimer);
+        pendingDuplicateConfirmTimer = setTimeout(() => {
+          pendingDuplicateConfirmPrefix = '';
+          refreshUiState();
+        }, 15000);
+        setSigeaProgress({
+          visible: true,
+          pct: 0,
+          tone: 'warn',
+          text: `手机已安装 ${expectedPrefix}，15 秒内再次点击「一键拉取最新包」将重复导入新副本（如需最新改动可点「电脑现打包并拉取」）。`,
+          importedAvatar: '',
+          importedName: '',
+          importedChid: -1,
+        });
+        return { ok: false, needsConfirm: true, prefix: expectedPrefix };
+      }
+    }
+    clearDuplicateConfirm();
+
+    const qs = new URLSearchParams({ format: format === 'png' ? 'png' : 'charx' });
+    if (fileName) qs.set('name', fileName);
+
+    setSigeaProgress({
+      visible: true,
+      pct: 8,
+      tone: 'info',
+      text: `正在从电脑拉取最新 Sigea 包${latestMeta?.name ? ` (${latestMeta.name})` : ''}…`,
+      importedAvatar: '',
+      importedName: '',
+      importedChid: -1,
+    });
+
+    const dl = await downloadBinaryWithProgress(
+      `${baseUrl}/api/sigea/latest-file?${qs.toString()}`,
+      { 'X-Bridge-Token': token },
+      (received, total) => {
+        const pct = total > 0 ? Math.min(78, 8 + Math.round((received / total) * 70)) : 40;
+        const sizeDesc = total > 0
+          ? `${formatBytes(received)} / ${formatBytes(total)}`
+          : formatBytes(received);
+        setSigeaProgress({
+          visible: true,
+          pct,
+          tone: 'info',
+          text: `正在下载 Sigea 包… ${sizeDesc}`,
+        });
+      }
+    );
+
+    const resolvedName = dl.fileName || fileName || latestMeta?.name || `Sigea_Latest.${format}`;
+    setSigeaProgress({
+      visible: true,
+      pct: 84,
+      tone: 'info',
+      text: `下载完成 (${formatBytes(dl.bytes.byteLength)})，正在导入 Luker 角色卡…`,
+    });
+
+    const imp = await importDownloadedCardBytes(dl.bytes, resolvedName, { autoSelect });
+    const durationMs = Date.now() - startedAt;
+    const unpackHint = imp.capsulePackerActive
+      ? 'ST-Capsule-Packer 将自动解包挂齐全部世界书与专属预设'
+      : '点开该角色卡后将由内置引导自动挂齐世界书与预设';
+
+    setSigeaProgress({
+      visible: true,
+      pct: 100,
+      tone: 'ok',
+      text: `导入成功：${imp.characterName}（${formatBytes(dl.bytes.byteLength)} · ${(durationMs / 1000).toFixed(1)}s）。${unpackHint}`,
+      importedAvatar: imp.importedAvatar,
+      importedName: imp.characterName,
+      importedChid: imp.characterId,
+    });
+
+    pushActivity('拉取最新 Sigea 包', `${resolvedName} (${formatBytes(dl.bytes.byteLength)})`);
+    sendStateUpdate();
+    globalThis.toastr?.success?.(`已拉取并导入 ${imp.characterName}，${unpackHint}`, 'Sigea 同步完成');
+
+    return {
+      ...imp,
+      bytes: dl.bytes.byteLength,
+      durationMs,
+    };
+  } catch (err) {
+    const msg = err?.message || String(err);
+    setSigeaProgress({
+      visible: true,
+      pct: 0,
+      tone: 'err',
+      text: `拉取失败：${msg}`,
+      importedAvatar: '',
+      importedName: '',
+      importedChid: -1,
+    });
+    pushActivity('拉取 Sigea 失败', msg, false);
+    globalThis.toastr?.error?.(msg, 'Sigea 拉取失败');
+    throw err;
+  } finally {
+    if (!_chained) {
+      sigeaBusy = false;
+      sigeaBusyKind = '';
+      refreshUiState();
+    }
+  }
+}
+
+async function buildAndPullSigeaPackage({ prefix = '', format = 'charx', updateReadme = true } = {}) {
+  if (sigeaBusy) {
+    throw new Error('当前有正在进行的 Sigea 同步任务，请稍候');
+  }
+  sigeaBusy = true;
+  sigeaBusyKind = 'build-pull';
+  clearDuplicateConfirm();
+  try {
+    const { baseUrl, token } = await ensureBridgeHttpReady();
+    const desiredPrefix = String(prefix || '').trim();
+    setSigeaProgress({
+      visible: true,
+      pct: 10,
+      tone: 'info',
+      text: `已通知电脑打包最新 Sigea${desiredPrefix ? ` ${desiredPrefix}` : ''}，正在执行 CharXParser 校验…`,
+      importedAvatar: '',
+      importedName: '',
+      importedChid: -1,
+    });
+
+    const fetcher = origWindowFetch || window.fetch.bind(window);
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 130000) : null;
+    let buildData;
+    try {
+      const resp = await fetcher(`${baseUrl}/api/sigea/build`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Bridge-Token': token,
+        },
+        body: JSON.stringify({
+          prefix: desiredPrefix,
+          updateReadme: updateReadme !== false,
+        }),
+        signal: ctrl?.signal,
+      });
+      buildData = await resp.json().catch(() => ({}));
+      if (!resp.ok || !buildData.ok) {
+        throw new Error(buildData.error || `电脑打包失败 (HTTP ${resp.status})`);
+      }
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    if (buildData.status) {
+      sigeaStatus = buildData.status;
+      sigeaStatusError = '';
+    }
+    pushActivity(
+      '电脑打包 Sigea',
+      `${buildData.prefix || ''} (${((buildData.durationMs || 0) / 1000).toFixed(1)}s)`
+    );
+
+    const targetName = format === 'png' ? buildData.png?.name : buildData.charx?.name;
+    const pullRes = await pullLatestSigeaPackage({
+      format,
+      fileName: targetName || '',
+      skipDuplicateGuard: true,
+      _chained: true,
+    });
+
+    return {
+      ok: true,
+      build: {
+        prefix: buildData.prefix,
+        durationMs: buildData.durationMs,
+        summary: buildData.summary,
+      },
+      pull: pullRes,
+    };
+  } catch (err) {
+    const msg = err?.name === 'AbortError' ? '电脑打包超时（超过 130 秒）' : (err?.message || String(err));
+    setSigeaProgress({
+      visible: true,
+      pct: 0,
+      tone: 'err',
+      text: `打包并拉取失败：${msg}`,
+      importedAvatar: '',
+      importedName: '',
+      importedChid: -1,
+    });
+    pushActivity('电脑打包失败', msg, false);
+    globalThis.toastr?.error?.(msg, 'Sigea 打包失败');
+    throw err;
+  } finally {
+    sigeaBusy = false;
+    sigeaBusyKind = '';
+    refreshUiState();
+  }
+}
+
+async function gzipUtf8Text(text) {
+  const rawBytes = new TextEncoder().encode(text);
+  if (typeof CompressionStream === 'function') {
+    try {
+      const cs = new CompressionStream('gzip');
+      const writer = cs.writable.getWriter();
+      writer.write(rawBytes);
+      writer.close();
+      const compressedAb = await new Response(cs.readable).arrayBuffer();
+      return { bytes: new Uint8Array(compressedAb), encoding: 'gzip', rawBytesLen: rawBytes.byteLength };
+    } catch {}
+  }
+  return { bytes: rawBytes, encoding: '', rawBytesLen: rawBytes.byteLength };
+}
+
+function resolveDefaultUploadAvatar() {
+  const ctx = getCtx();
+  const chars = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  const chid = ctx?.characterId;
+  if (uploadSelectedAvatar && chars.some((c) => c?.avatar === uploadSelectedAvatar)) {
+    return uploadSelectedAvatar;
+  }
+  if (chid !== undefined && chid !== null && chars[chid]?.avatar) {
+    return chars[chid].avatar;
+  }
+  const sigeaCards = findInstalledSigeaCards(chars);
+  if (sigeaCards.length > 0) return sigeaCards[0].avatar;
+  return chars.find((c) => c?.avatar)?.avatar || '';
+}
+
+async function packAndUploadPhoneCapsule({ avatar = '', includeChats = true } = {}) {
+  if (sigeaBusy) {
+    throw new Error('当前有正在进行的 Sigea 同步任务，请稍候');
+  }
+  sigeaBusy = true;
+  sigeaBusyKind = 'upload';
+  const startedAt = Date.now();
+  try {
+    const { baseUrl, token } = await ensureBridgeHttpReady();
+    const ctx = getCtx();
+    const targetAvatar = String(avatar || '').trim() || resolveDefaultUploadAvatar();
+    if (!targetAvatar) {
+      throw new Error('手机端未选中任何角色卡，请先打开或选择要打包上传的角色卡');
+    }
+
+    setSigeaProgress({
+      visible: true,
+      pct: 6,
+      tone: 'info',
+      text: `正在读取角色卡本体：${targetAvatar}…`,
+      importedAvatar: '',
+      importedName: '',
+      importedChid: -1,
+    });
+
+    const fullCard = await stApiCall('/api/characters/get', 'POST', { avatar_url: targetAvatar });
+    const charName = fullCard?.data?.name || fullCard?.name || targetAvatar.replace(/\.(png|charx)$/i, '');
+    const charKey = targetAvatar.replace(/\.[^/.]+$/, '');
+
+    // Avatar PNG base64
+    let avatarPngBase64 = '';
+    try {
+      setSigeaProgress({ visible: true, pct: 12, tone: 'info', text: '正在读取角色封面原图…' });
+      const fetcher = origWindowFetch || window.fetch.bind(window);
+      const avResp = await fetcher(`/characters/${encodeURIComponent(targetAvatar)}`, { cache: 'no-store' });
+      if (avResp.ok) {
+        const avBuf = new Uint8Array(await avResp.arrayBuffer());
+        avatarPngBase64 = uint8ArrayToBase64(avBuf);
+      }
+    } catch {}
+
+    // Settings + Worldbook bindings
+    setSigeaProgress({ visible: true, pct: 18, tone: 'info', text: '正在扫描绑定世界书与预设…' });
+    let settingsJson = {};
+    let parsedServerSettings = {};
+    try {
+      settingsJson = await stApiCall('/api/settings/get', 'POST', {});
+      if (typeof settingsJson?.settings === 'string') {
+        parsedServerSettings = JSON.parse(settingsJson.settings);
+      } else if (settingsJson?.settings && typeof settingsJson.settings === 'object') {
+        parsedServerSettings = settingsJson.settings;
+      }
+    } catch {}
+
+    const manifest = fullCard?.data?.extensions?.st_capsule_manifest || null;
+    const primaryWb = String(
+      fullCard?.data?.extensions?.world || manifest?.primary_worldbook || ''
+    ).trim() || null;
+
+    const charLoreArr =
+      parsedServerSettings?.world_info_settings?.world_info?.charLore ||
+      parsedServerSettings?.world_info?.charLore ||
+      ctx?.worldInfo?.charLore ||
+      [];
+    const loreEntry = Array.isArray(charLoreArr)
+      ? charLoreArr.find((e) => e && (e.name === charKey || e.name === targetAvatar))
+      : null;
+
+    const extraSet = new Set();
+    for (const b of (Array.isArray(loreEntry?.extraBooks) ? loreEntry.extraBooks : [])) {
+      if (b && b !== primaryWb) extraSet.add(b);
+    }
+    for (const b of (Array.isArray(manifest?.extra_worldbooks) ? manifest.extra_worldbooks : [])) {
+      if (b && b !== primaryWb) extraSet.add(b);
+    }
+    const extraWbs = [...extraSet];
+    const globalWbs = Array.isArray(ctx?.worldInfo?.selected_world_info)
+      ? [...ctx.worldInfo.selected_world_info]
+      : [];
+
+    const allBookNames = [...new Set([primaryWb, ...extraWbs].filter(Boolean))];
+    const books = [];
+    const batchSize = 4;
+    for (let i = 0; i < allBookNames.length; i += batchSize) {
+      const slice = allBookNames.slice(i, i + batchSize);
+      const batchResults = await Promise.all(
+        slice.map(async (wbName) => {
+          try {
+            const data = await stApiCall('/api/worldinfo/get', 'POST', { name: wbName });
+            const entries = data?.entries && typeof data.entries === 'object' ? data.entries : {};
+            const roles = [];
+            if (wbName === primaryWb) roles.push('primary');
+            if (extraSet.has(wbName)) roles.push('extra');
+            return {
+              name: wbName,
+              roles,
+              entry_count: Object.keys(entries).length,
+              data,
+            };
+          } catch {
+            return null;
+          }
+        })
+      );
+      for (const b of batchResults) {
+        if (b) books.push(b);
+      }
+      const doneCount = Math.min(allBookNames.length, i + slice.length);
+      const pct = allBookNames.length > 0 ? 20 + Math.round((doneCount / allBookNames.length) * 38) : 58;
+      setSigeaProgress({
+        visible: true,
+        pct,
+        tone: 'info',
+        text: `正在打包世界书 ${doneCount} / ${allBookNames.length}…`,
+      });
+    }
+
+    // Bound or Active OpenAI Preset
+    setSigeaProgress({ visible: true, pct: 62, tone: 'info', text: '正在读取绑定预设与正则…' });
+    const pm = typeof ctx?.getPresetManager === 'function' ? ctx.getPresetManager('openai') : null;
+    const activePresetName = pm?.getSelectedPresetName?.() || '';
+    const boundPresetName = manifest?.bound_preset?.name || activePresetName || '';
+    const presetItems = [];
+    const presetNamesToRead = [...new Set([boundPresetName, activePresetName].filter(Boolean))];
+    for (const pName of presetNamesToRead) {
+      let pData = null;
+      try {
+        if (typeof pm?.getCompletionPresetByName === 'function') {
+          pData = pm.getCompletionPresetByName(pName);
+        }
+      } catch {}
+      if (!pData) {
+        try {
+          pData = await stApiCall('/api/presets/get', 'POST', { apiId: 'openai', name: pName });
+        } catch {}
+      }
+      if (pData && typeof pData === 'object') {
+        presetItems.push({
+          name: pName,
+          is_active: pName === activePresetName,
+          data: pData,
+        });
+      }
+    }
+
+    // Chats (optional, default true)
+    const chats = [];
+    if (includeChats) {
+      setSigeaProgress({ visible: true, pct: 66, tone: 'info', text: '正在获取该角色卡的聊天记录清单…' });
+      let rawChatList = [];
+      try {
+        const r = await stApiCall('/api/characters/chats', 'POST', { avatar_url: targetAvatar });
+        rawChatList = Array.isArray(r) ? r : Object.values(r || {});
+      } catch {
+        rawChatList = [];
+      }
+      if (rawChatList.length === 0) {
+        try {
+          const rSimple = await stApiCall('/api/characters/chats', 'POST', { avatar_url: targetAvatar, simple: true });
+          rawChatList = Array.isArray(rSimple) ? rSimple : Object.values(rSimple || {});
+        } catch {}
+      }
+      const activeChatId = ctx?.getCurrentChatId?.() || '';
+      const validChats = rawChatList
+        .map((c) => String(c?.file_name || c?.file_id || '').replace(/\.jsonl$/i, '').trim())
+        .filter(Boolean);
+
+      for (let i = 0; i < validChats.length; i++) {
+        const fileId = validChats[i];
+        try {
+          const msgs = await stApiCall('/api/chats/get', 'POST', {
+            ch_name: charName,
+            file_name: fileId,
+            avatar_url: targetAvatar,
+          });
+          if (Array.isArray(msgs)) {
+            chats.push({
+              file_id: fileId,
+              file_name: `${fileId}.jsonl`,
+              is_active_chat: fileId === activeChatId,
+              message_count: Math.max(0, msgs.length - 1),
+              chat_metadata: msgs[0]?.chat_metadata || {},
+              messages: msgs,
+            });
+          }
+        } catch {}
+        const pct = validChats.length > 0 ? 67 + Math.round(((i + 1) / validChats.length) * 16) : 83;
+        setSigeaProgress({
+          visible: true,
+          pct,
+          tone: 'info',
+          text: `正在打包聊天记录 ${i + 1} / ${validChats.length}…`,
+        });
+      }
+    }
+
+    // Assemble standard st_capsule_v1 payload
+    setSigeaProgress({ visible: true, pct: 86, tone: 'info', text: '正在压缩封装标准胶囊 (.stcapsule.json)…' });
+    const extSettings = ctx?.extensionSettings || {};
+    const capsuleObj = {
+      spec: 'st_capsule_v1',
+      version: '1.2.0',
+      exported_at: new Date().toISOString(),
+      source: 'Luker-AGY-Bridge-v1.1.0',
+      character: {
+        name: charName,
+        avatar: targetAvatar,
+        card: fullCard,
+        avatar_png_base64: avatarPngBase64,
+      },
+      persona: {
+        user_name: ctx?.name1 || '',
+        user_avatar: ctx?.powerUserSettings?.default_persona || '',
+        description: ctx?.powerUserSettings?.persona_description || '',
+        lorebook: '',
+      },
+      presets: {
+        active_preset_name: activePresetName,
+        items: presetItems,
+      },
+      regex: {
+        global: Array.isArray(extSettings.regex) ? extSettings.regex : [],
+        scoped: Array.isArray(fullCard?.data?.extensions?.regex_scripts)
+          ? fullCard.data.extensions.regex_scripts
+          : [],
+        preset: Array.isArray(presetItems[0]?.data?.extensions?.regex_scripts)
+          ? presetItems[0].data.extensions.regex_scripts
+          : [],
+      },
+      tavern_helper: {
+        global_scripts: Array.isArray(extSettings?.tavern_helper?.scripts)
+          ? extSettings.tavern_helper.scripts
+          : [],
+        character_scripts: fullCard?.data?.extensions?.tavern_helper || [],
+      },
+      worldbooks: {
+        bindings: {
+          primary: primaryWb,
+          extra: extraWbs,
+          global: globalWbs,
+        },
+        books,
+      },
+      chats,
+    };
+
+    const jsonText = JSON.stringify(capsuleObj);
+    const compressed = await gzipUtf8Text(jsonText);
+    const uploadFileName = `${charName}.stcapsule.json`;
+
+    setSigeaProgress({
+      visible: true,
+      pct: 92,
+      tone: 'info',
+      text: `正在上传到电脑 (${formatBytes(compressed.bytes.byteLength)}${compressed.encoding ? ` · GZIP自 ${formatBytes(compressed.rawBytesLen)}` : ''})…`,
+    });
+
+    const fetcher = origWindowFetch || window.fetch.bind(window);
+    const headers = {
+      'X-Bridge-Token': token,
+      'Content-Type': 'application/octet-stream',
+      'X-Capsule-Filename': encodeURIComponent(uploadFileName),
+      'X-Capsule-Meta': encodeURIComponent(
+        JSON.stringify({
+          characterName: charName,
+          avatar: targetAvatar,
+          worldbookCount: books.length,
+          presetCount: presetItems.length,
+          chatCount: chats.length,
+          includeChats: Boolean(includeChats),
+          deviceName: getSettings().deviceName || 'Luker Android',
+        })
+      ),
+    };
+    if (compressed.encoding) {
+      headers['Content-Encoding'] = compressed.encoding;
+    }
+
+    const resp = await fetcher(`${baseUrl}/api/sigea/upload-capsule`, {
+      method: 'POST',
+      headers,
+      body: compressed.bytes,
+    });
+    const resJson = await resp.json().catch(() => ({}));
+    if (!resp.ok || !resJson.ok) {
+      throw new Error(resJson.error || `上传失败 (HTTP ${resp.status})`);
+    }
+
+    const durationMs = Date.now() - startedAt;
+    const summaryText = `已打包上传至电脑：${resJson.fileName}（${formatBytes(resJson.size)} · ${books.length}本世界书 · ${chats.length}段聊天 · ${(durationMs / 1000).toFixed(1)}s）`;
+    setSigeaProgress({
+      visible: true,
+      pct: 100,
+      tone: 'ok',
+      text: summaryText,
+      importedAvatar: '',
+      importedName: '',
+      importedChid: -1,
+    });
+    pushActivity('打包上传胶囊', `${resJson.fileName} (${books.length}书/${chats.length}聊)`);
+    globalThis.toastr?.success?.(summaryText, '胶囊上传成功');
+    fetchSigeaStatus({ silent: true }).catch(() => {});
+
+    return {
+      ok: true,
+      ...resJson,
+      stats: {
+        characterName: charName,
+        avatar: targetAvatar,
+        worldbookCount: books.length,
+        presetCount: presetItems.length,
+        chatCount: chats.length,
+        durationMs,
+      },
+    };
+  } catch (err) {
+    const msg = err?.message || String(err);
+    setSigeaProgress({
+      visible: true,
+      pct: 0,
+      tone: 'err',
+      text: `打包上传失败：${msg}`,
+      importedAvatar: '',
+      importedName: '',
+      importedChid: -1,
+    });
+    pushActivity('打包上传失败', msg, false);
+    globalThis.toastr?.error?.(msg, '打包上传失败');
+    throw err;
+  } finally {
+    sigeaBusy = false;
+    sigeaBusyKind = '';
+    refreshUiState();
+  }
 }
 
 // ============================================================================
@@ -707,6 +1524,25 @@ async function handleRpc(method, params = {}) {
     return { ok: true, name };
   }
 
+  if (method === 'pull_sigea_package') {
+    if (!settings.allowWrite) {
+      throw new Error('手机端已关闭「允许 AGY 写入手机数据」开关');
+    }
+    return await pullLatestSigeaPackage({
+      format: params.format === 'png' ? 'png' : 'charx',
+      fileName: params.fileName ? String(params.fileName) : '',
+      autoSelect: Boolean(params.autoSelect),
+      skipDuplicateGuard: true,
+    });
+  }
+
+  if (method === 'pack_and_upload_capsule') {
+    return await packAndUploadPhoneCapsule({
+      avatar: params.avatar ? String(params.avatar) : '',
+      includeChats: params.includeChats !== false,
+    });
+  }
+
   if (method === 'cloud_health') {
     if (!activeHttpUrl || !settings.token) {
       return { ok: false, error: 'Bridge not connected' };
@@ -890,7 +1726,24 @@ async function connectBridge() {
 
       if (msg.type === 'welcome') {
         charlibStatus = msg.charlib || { online: false };
+        if (msg.sigea && typeof msg.sigea === 'object') {
+          sigeaStatus = { ...(sigeaStatus || {}), ...msg.sigea };
+          sigeaStatusError = '';
+        }
         refreshUiState();
+        fetchSigeaStatus({ silent: true }).catch(() => {});
+        return;
+      }
+
+      if (msg.type === 'sigea_update') {
+        if (msg.sigea && typeof msg.sigea === 'object') {
+          sigeaStatus = { ...(sigeaStatus || {}), ...msg.sigea };
+          sigeaStatusError = '';
+          refreshUiState();
+        }
+        if (document.getElementById('lab-bridge-dialog')) {
+          fetchSigeaStatus({ silent: true }).catch(() => {});
+        }
         return;
       }
 
@@ -974,20 +1827,104 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+function renderSigeaMetaHtml() {
+  if (connState !== 'connected' && !sigeaStatus) {
+    return `<div class="lab-desc">连接电脑桥接后，自动显示电脑端最新 Sigea 单卡包与未打包改动状态。</div>`;
+  }
+  if (sigeaStatusError && !sigeaStatus) {
+    return `<div class="lab-desc" style="color:#fca5a5;">${escapeHtml(sigeaStatusError)}</div>`;
+  }
+  const st = sigeaStatus;
+  if (!st) {
+    return `<div class="lab-desc">正在查询电脑端最新 Sigea 包状态…</div>`;
+  }
+  const latest = st.latestCharx;
+  const installed = findInstalledSigeaCards(getCtx()?.characters || []);
+  const phoneTop = installed[0] || null;
+  const pcPrefix = latest?.prefix || '';
+  const hasSameOnPhone = Boolean(pcPrefix && installed.some((c) => c.prefix === pcPrefix));
+
+  const changeBadge = st.hasPendingChanges
+    ? `<span class="lab-badge lab-badge-warn">电脑有 ${st.pendingChangeCount || 1} 项未打包改动</span>`
+    : `<span class="lab-badge lab-badge-ok">电脑产物已是最新</span>`;
+
+  const versionBadge = !latest
+    ? `<span class="lab-badge lab-badge-muted">电脑暂无成品包</span>`
+    : hasSameOnPhone
+      ? `<span class="lab-badge lab-badge-ok">手机已装 ${escapeHtml(pcPrefix)}</span>`
+      : phoneTop?.prefix
+        ? `<span class="lab-badge lab-badge-accent">手机 ${escapeHtml(phoneTop.prefix)} ➔ 可拉取 ${escapeHtml(pcPrefix || '新版')}</span>`
+        : `<span class="lab-badge lab-badge-accent">可拉取 ${escapeHtml(pcPrefix || '最新版')}</span>`;
+
+  const recentPending = (st.recentChanges || [])
+    .filter((r) => !latest || (r.mtimeMs || 0) > (latest.mtimeMs || 0))
+    .slice(0, 3);
+  const recentHtml = recentPending.length > 0
+    ? `<div class="lab-recent-changes">未打包改动：${recentPending.map((r) => escapeHtml(r.baseName || r.name)).join('、')}</div>`
+    : '';
+
+  const pkgLine = latest
+    ? `
+      <div class="lab-sigea-pkg-name">${escapeHtml(latest.name)}</div>
+      <div>体积：<b>${escapeHtml(formatBytes(latest.size))}</b> · 构建时间：${escapeHtml(formatShortDateTime(latest.mtimeMs))}${st.worldbookCount ? ` · 世界书：<b>${st.worldbookCount} 本</b>` : ''}</div>
+    `
+    : `<div class="lab-sigea-pkg-name">电脑输出目录暂无 .charx，点下方「电脑现打包并拉取」可直接构建。</div>`;
+
+  const errLine = sigeaStatusError
+    ? `<div style="color:#fca5a5;font-size:11.5px;">状态刷新异常：${escapeHtml(sigeaStatusError)}</div>`
+    : '';
+
+  return `
+    ${pkgLine}
+    <div class="lab-sigea-badges">
+      ${changeBadge}
+      ${versionBadge}
+      ${st.suggestedPrefix ? `<span class="lab-badge lab-badge-muted">下次打包 ${escapeHtml(st.suggestedPrefix)}</span>` : ''}
+    </div>
+    ${recentHtml}
+    ${errLine}
+  `;
+}
+
 function refreshUiState() {
   const badge = getStatusBadgeInfo();
+  const isOnline = connState === 'connected' || Boolean(activeHttpUrl && getSettings().token);
 
   const inlinePill = document.getElementById('lab-inline-pill');
   if (inlinePill) {
     inlinePill.className = `lab-pill ${badge.cls}`;
     inlinePill.textContent = badge.text;
   }
+
   const inlineHint = document.getElementById('lab-inline-hint');
   if (inlineHint) {
-    inlineHint.textContent =
-      connState === 'connected'
-        ? `当前通道：${activeHttpUrl}`
-        : (lastConnError || '打开设置抽屉粘贴电脑端配对码即可自动连接');
+    if (sigeaProgress.visible && sigeaProgress.text) {
+      inlineHint.textContent = sigeaProgress.text;
+    } else if (connState === 'connected') {
+      const latest = sigeaStatus?.latestCharx;
+      const latestDesc = latest
+        ? `电脑最新：${latest.prefix || latest.name} (${formatBytes(latest.size)})${sigeaStatus?.hasPendingChanges ? ` · 有${sigeaStatus.pendingChangeCount || 1}项未打包改动` : ''}`
+        : `当前通道：${activeHttpUrl}`;
+      inlineHint.textContent = latestDesc;
+    } else {
+      inlineHint.textContent = lastConnError || '打开设置抽屉粘贴电脑端配对码即可自动连接';
+    }
+  }
+
+  const inlinePullBtn = document.getElementById('lab-inline-pull-sigea');
+  const inlineBuildBtn = document.getElementById('lab-inline-build-sigea');
+  const inlineUploadBtn = document.getElementById('lab-inline-upload-sigea');
+  if (inlinePullBtn) {
+    inlinePullBtn.disabled = sigeaBusy || !isOnline;
+    inlinePullBtn.textContent = sigeaBusyKind === 'pull' ? '拉取中…' : '📥 拉取最新';
+  }
+  if (inlineBuildBtn) {
+    inlineBuildBtn.disabled = sigeaBusy || !isOnline;
+    inlineBuildBtn.textContent = sigeaBusyKind === 'build-pull' ? '打包中…' : '⚡ 现打并拉';
+  }
+  if (inlineUploadBtn) {
+    inlineUploadBtn.disabled = sigeaBusy || !isOnline;
+    inlineUploadBtn.textContent = sigeaBusyKind === 'upload' ? '上传中…' : '📤 打包上传';
   }
 
   const dlgPill = document.getElementById('lab-dlg-pill');
@@ -1000,6 +1937,62 @@ function refreshUiState() {
   if (errBox) {
     errBox.textContent = lastConnError || '';
     errBox.style.display = lastConnError ? 'block' : 'none';
+  }
+
+  const sigeaMetaEl = document.getElementById('lab-sigea-meta');
+  if (sigeaMetaEl) {
+    sigeaMetaEl.innerHTML = renderSigeaMetaHtml();
+  }
+
+  const sigeaPullBtn = document.getElementById('lab-sigea-pull-btn');
+  const sigeaBuildPullBtn = document.getElementById('lab-sigea-build-pull-btn');
+  const sigeaUploadBtn = document.getElementById('lab-sigea-upload-btn');
+  const sigeaRefreshBtn = document.getElementById('lab-sigea-refresh-btn');
+  if (sigeaPullBtn) {
+    sigeaPullBtn.disabled = sigeaBusy || !isOnline || (sigeaStatus && !sigeaStatus.latestCharx);
+    sigeaPullBtn.textContent = sigeaBusyKind === 'pull'
+      ? '正在拉取导入…'
+      : pendingDuplicateConfirmPrefix
+        ? `确认重复拉取 ${pendingDuplicateConfirmPrefix}`
+        : `📥 一键拉取最新包${sigeaStatus?.latestCharx?.prefix ? ` ${sigeaStatus.latestCharx.prefix}` : ''}`;
+  }
+  if (sigeaBuildPullBtn) {
+    sigeaBuildPullBtn.disabled = sigeaBusy || !isOnline;
+    sigeaBuildPullBtn.textContent = sigeaBusyKind === 'build-pull'
+      ? '电脑打包与拉取中…'
+      : `⚡ 电脑现打包并拉取${sigeaStatus?.suggestedPrefix ? ` ${sigeaStatus.suggestedPrefix}` : ''}`;
+  }
+  if (sigeaUploadBtn) {
+    sigeaUploadBtn.disabled = sigeaBusy || !isOnline;
+    sigeaUploadBtn.textContent = sigeaBusyKind === 'upload'
+      ? '正在打包上传电脑…'
+      : '📤 一键打包当前卡上传电脑';
+  }
+  if (sigeaRefreshBtn) {
+    sigeaRefreshBtn.disabled = sigeaBusy || !isOnline;
+  }
+
+  const progBox = document.getElementById('lab-sigea-progress');
+  if (progBox) {
+    if (!sigeaProgress.visible) {
+      progBox.style.display = 'none';
+    } else {
+      progBox.style.display = 'flex';
+      progBox.className = `lab-progress-box is-${sigeaProgress.tone || 'info'}`;
+      const textEl = progBox.querySelector('#lab-sigea-progress-text');
+      const fillEl = progBox.querySelector('#lab-sigea-progress-fill');
+      const switchBtn = progBox.querySelector('#lab-sigea-switch-btn');
+      if (textEl) textEl.textContent = sigeaProgress.text || '';
+      if (fillEl) fillEl.style.width = `${Math.max(0, Math.min(100, Number(sigeaProgress.pct) || 0))}%`;
+      if (switchBtn) {
+        if (sigeaProgress.importedChid >= 0 && sigeaProgress.tone === 'ok') {
+          switchBtn.style.display = 'inline-flex';
+          switchBtn.textContent = `切换到新版卡：${sigeaProgress.importedName || '新导入角色'}`;
+        } else {
+          switchBtn.style.display = 'none';
+        }
+      }
+    }
   }
 
   const cloudInfo = document.getElementById('lab-cloud-status');
@@ -1033,6 +2026,28 @@ function refreshUiState() {
   }
 }
 
+function buildUploadCharOptionsHtml() {
+  const ctx = getCtx();
+  const chars = Array.isArray(ctx?.characters) ? ctx.characters : [];
+  const defaultAv = resolveDefaultUploadAvatar();
+  uploadSelectedAvatar = defaultAv;
+  if (chars.length === 0) {
+    return '<option value="">未检测到角色卡</option>';
+  }
+  const activeAv = ctx?.characterId !== undefined && ctx?.characterId !== null
+    ? chars[ctx.characterId]?.avatar || ''
+    : '';
+  return chars
+    .filter((c) => c?.avatar)
+    .map((c) => {
+      const tag = c.avatar === activeAv ? ' [当前]' : '';
+      const label = `${c.name || c.avatar}${tag}`;
+      const sel = c.avatar === defaultAv ? 'selected' : '';
+      return `<option value="${escapeHtml(c.avatar)}" ${sel}>${escapeHtml(label)}</option>`;
+    })
+    .join('');
+}
+
 function openBridgeDrawer() {
   document.getElementById('lab-bridge-dialog')?.remove();
   const s = getSettings();
@@ -1052,6 +2067,56 @@ function openBridgeDrawer() {
 
       <div class="lab-body">
         <div id="lab-dlg-err" class="lab-alert" style="display:none;"></div>
+
+        <section class="lab-card lab-sigea-card">
+          <div class="lab-card-head-row">
+            <div class="lab-card-title">Sigea 单卡包双向同步</div>
+            <button id="lab-sigea-refresh-btn" type="button" class="lab-mini-btn">↻ 刷新状态</button>
+          </div>
+          <div id="lab-sigea-meta" class="lab-sigea-meta">正在读取电脑端最新包状态…</div>
+
+          <div class="lab-sigea-btn-grid">
+            <button id="lab-sigea-pull-btn" type="button" class="lab-btn lab-btn-primary">📥 一键拉取最新包</button>
+            <button id="lab-sigea-build-pull-btn" type="button" class="lab-btn lab-btn-accent">⚡ 电脑现打包并拉取</button>
+          </div>
+
+          <details class="lab-details">
+            <summary>高级选项：自定义打包前缀 / 格式</summary>
+            <div class="lab-details-body">
+              <div class="lab-grid-2">
+                <label class="lab-field">
+                  <span>自定义短前缀（留空自动递增）</span>
+                  <input id="lab-sigea-custom-prefix" type="text" class="lab-input" placeholder="${escapeHtml(sigeaStatus?.suggestedPrefix || '[A1217_2]')}" autocomplete="off" />
+                </label>
+                <label class="lab-field">
+                  <span>拉取格式</span>
+                  <select id="lab-sigea-format" class="lab-input">
+                    <option value="charx" selected>.charx 单卡包（推荐，体积小）</option>
+                    <option value="png">.png 角色卡原图包</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </details>
+
+          <div id="lab-sigea-progress" class="lab-progress-box" style="display:none;">
+            <div id="lab-sigea-progress-text"></div>
+            <div class="lab-progress-bar"><div id="lab-sigea-progress-fill" class="lab-progress-fill"></div></div>
+            <button id="lab-sigea-switch-btn" type="button" class="lab-btn lab-btn-success" style="display:none;min-height:34px;font-size:12px;">切换到新版卡</button>
+          </div>
+
+          <div class="lab-divider"></div>
+          <div class="lab-subhead">手机端打包上传电脑（标准 .stcapsule.json 备份）</div>
+          <label class="lab-field">
+            <span>选择要打包上传的角色卡</span>
+            <select id="lab-upload-char-select" class="lab-input">${buildUploadCharOptionsHtml()}</select>
+          </label>
+          <label class="lab-switch">
+            <input id="lab-upload-include-chats" type="checkbox" ${uploadIncludeChats ? 'checked' : ''} />
+            <span>附带该角色卡的全部聊天记录（经 GZIP 压缩直传电脑）</span>
+          </label>
+          <button id="lab-sigea-upload-btn" type="button" class="lab-btn lab-btn-success">📤 一键打包当前卡上传电脑</button>
+        </section>
 
         <section class="lab-card">
           <div class="lab-card-title">一键配对（推荐）</div>
@@ -1147,6 +2212,50 @@ function openBridgeDrawer() {
   dlg.addEventListener('click', (ev) => {
     if (ev.target === dlg) close();
   });
+
+  // Sigea Sync Controls
+  dlg.querySelector('#lab-sigea-refresh-btn')?.addEventListener('click', () => {
+    fetchSigeaStatus({ silent: true }).catch(() => {});
+  });
+
+  dlg.querySelector('#lab-sigea-pull-btn')?.addEventListener('click', () => {
+    const fmt = dlg.querySelector('#lab-sigea-format')?.value || 'charx';
+    pullLatestSigeaPackage({ format: fmt }).catch(() => {});
+  });
+
+  dlg.querySelector('#lab-sigea-build-pull-btn')?.addEventListener('click', () => {
+    const fmt = dlg.querySelector('#lab-sigea-format')?.value || 'charx';
+    const customPrefix = (dlg.querySelector('#lab-sigea-custom-prefix')?.value || '').trim();
+    buildAndPullSigeaPackage({ prefix: customPrefix, format: fmt }).catch(() => {});
+  });
+
+  dlg.querySelector('#lab-sigea-switch-btn')?.addEventListener('click', async () => {
+    const chid = sigeaProgress.importedChid;
+    if (chid >= 0 && typeof getCtx()?.selectCharacterById === 'function') {
+      try {
+        await getCtx().selectCharacterById(String(chid));
+        close();
+      } catch {}
+    }
+  });
+
+  dlg.querySelector('#lab-upload-char-select')?.addEventListener('change', (ev) => {
+    uploadSelectedAvatar = ev.target.value || '';
+  });
+
+  dlg.querySelector('#lab-upload-include-chats')?.addEventListener('change', (ev) => {
+    uploadIncludeChats = Boolean(ev.target.checked);
+  });
+
+  dlg.querySelector('#lab-sigea-upload-btn')?.addEventListener('click', () => {
+    const selectedAv = dlg.querySelector('#lab-upload-char-select')?.value || '';
+    const incChats = Boolean(dlg.querySelector('#lab-upload-include-chats')?.checked);
+    packAndUploadPhoneCapsule({ avatar: selectedAv, includeChats: incChats }).catch(() => {});
+  });
+
+  if (connState === 'connected') {
+    fetchSigeaStatus({ silent: true }).catch(() => {});
+  }
 
   dlg.querySelector('#lab-pair-apply')?.addEventListener('click', () => {
     const raw = dlg.querySelector('#lab-pair-input')?.value || '';
@@ -1254,7 +2363,12 @@ function mountSettingsEntry() {
       <div class="inline-drawer-content">
         <div class="lab-inline-row">
           <span id="lab-inline-pill" class="lab-pill lab-pill-idle">未连接</span>
-          <button id="lab-open-drawer-btn" type="button" class="menu_button">打开桥接设置与日志</button>
+          <button id="lab-open-drawer-btn" type="button" class="menu_button">打开桥接与同步中心</button>
+        </div>
+        <div class="lab-inline-actions">
+          <button id="lab-inline-pull-sigea" type="button" class="lab-quick-btn">📥 拉取最新</button>
+          <button id="lab-inline-build-sigea" type="button" class="lab-quick-btn lab-quick-btn-accent">⚡ 现打并拉</button>
+          <button id="lab-inline-upload-sigea" type="button" class="lab-quick-btn lab-quick-btn-upload">📤 打包上传</button>
         </div>
         <div id="lab-inline-hint" class="lab-inline-hint">正在初始化…</div>
       </div>
@@ -1262,12 +2376,23 @@ function mountSettingsEntry() {
   `;
   host.appendChild(wrap);
 
-  const btn = wrap.querySelector('#lab-open-drawer-btn');
-  if (btn) {
-    const fn = () => openBridgeDrawer();
-    btn.addEventListener('click', fn);
-    domCleanups.push(() => btn.removeEventListener('click', fn));
-  }
+  const bindInline = (selector, handler) => {
+    const el = wrap.querySelector(selector);
+    if (!el) return;
+    el.addEventListener('click', handler);
+    domCleanups.push(() => el.removeEventListener('click', handler));
+  };
+
+  bindInline('#lab-open-drawer-btn', () => openBridgeDrawer());
+  bindInline('#lab-inline-pull-sigea', () => {
+    pullLatestSigeaPackage({ format: 'charx' }).catch(() => {});
+  });
+  bindInline('#lab-inline-build-sigea', () => {
+    buildAndPullSigeaPackage({ format: 'charx' }).catch(() => {});
+  });
+  bindInline('#lab-inline-upload-sigea', () => {
+    packAndUploadPhoneCapsule({ includeChats: uploadIncludeChats }).catch(() => {});
+  });
   refreshUiState();
 }
 
@@ -1289,12 +2414,18 @@ function registerSlashCommand() {
             connectBridge();
           } else if (arg === 'disconnect') {
             disconnectSocket(true);
+          } else if (arg === 'pull' || arg === 'sigea') {
+            pullLatestSigeaPackage({ format: 'charx' }).catch(() => {});
+          } else if (arg === 'pack' || arg === 'build') {
+            buildAndPullSigeaPackage({ format: 'charx' }).catch(() => {});
+          } else if (arg === 'upload') {
+            packAndUploadPhoneCapsule({ includeChats: true }).catch(() => {});
           } else {
             openBridgeDrawer();
           }
           return '';
         },
-        helpString: '打开或控制 Luker × AGY 桥接中心（/ab | /ab reconnect | /ab disconnect）',
+        helpString: '打开或控制 Luker × AGY 桥接中心（/ab | /ab pull | /ab pack | /ab upload | /ab reconnect | /ab disconnect）',
       })
     );
   } catch {}
@@ -1356,6 +2487,10 @@ function activateRuntime() {
   globalThis.__LukerAgyBridge = {
     version: EXT_VERSION,
     openDrawer: openBridgeDrawer,
+    pullLatestSigea: (opts) => pullLatestSigeaPackage(opts),
+    buildAndPullSigea: (opts) => buildAndPullSigeaPackage(opts),
+    packAndUploadCapsule: (opts) => packAndUploadPhoneCapsule(opts),
+    refreshSigeaStatus: () => fetchSigeaStatus({ silent: false }),
     reconnect: () => {
       disconnectSocket(false);
       connectBridge();
@@ -1368,6 +2503,7 @@ function activateRuntime() {
       activeLatencyMs,
       lastConnError,
       charlibStatus,
+      sigeaStatus,
     }),
   };
 

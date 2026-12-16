@@ -1,6 +1,7 @@
 // Pure helper utilities for Luker × AGY Bridge (browser + Node testable)
 
 export const LUKER_MAX_SAFE_CHAT_BYTES = 120;
+const FRONT_PREFIX_RE = /^(?:【[^】]{1,32}】|\[[^\]]{1,32}\])\s*/;
 
 export function utf8ByteLength(str) {
   const text = String(str ?? '');
@@ -8,6 +9,71 @@ export function utf8ByteLength(str) {
     return new TextEncoder().encode(text).length;
   }
   return unescape(encodeURIComponent(text)).length;
+}
+
+export function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function formatShortDateTime(ms) {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = (v) => String(v).padStart(2, '0');
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return sameDay ? `今天 ${hm}` : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+}
+
+export function extractLeadingPrefix(name) {
+  const m = String(name || '').trim().match(FRONT_PREFIX_RE);
+  return m ? m[0].trim() : '';
+}
+
+export function findInstalledSigeaCards(characters = []) {
+  if (!Array.isArray(characters)) return [];
+  const out = [];
+  for (let i = 0; i < characters.length; i++) {
+    const c = characters[i];
+    if (!c || !c.avatar) continue;
+    const name = String(c.name || c.avatar.replace(/\.(png|charx)$/i, ''));
+    const avatar = String(c.avatar);
+    const mf = c.data?.extensions?.st_capsule_manifest;
+    const isSigea =
+      /🧛|sigea/i.test(`${name} ${avatar}`) ||
+      Boolean(mf?.primary_worldbook && /sigea/i.test(mf.primary_worldbook));
+    if (!isSigea) continue;
+    out.push({
+      index: i,
+      avatar,
+      name,
+      prefix: mf?.prefix || extractLeadingPrefix(name) || extractLeadingPrefix(avatar),
+      dateAdded: c.date_added || 0,
+    });
+  }
+  out.sort((a, b) => (b.dateAdded || 0) - (a.dateAdded || 0) || b.index - a.index);
+  return out;
+}
+
+export function uint8ArrayToBase64(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (typeof Buffer !== 'undefined' && typeof btoa === 'undefined') {
+    return Buffer.from(u8).toString('base64');
+  }
+  const chunkSize = 0x8000;
+  const parts = [];
+  for (let i = 0; i < u8.length; i += chunkSize) {
+    const slice = u8.subarray(i, Math.min(i + chunkSize, u8.length));
+    parts.push(String.fromCharCode.apply(null, slice));
+  }
+  return btoa(parts.join(''));
 }
 
 export function normalizeBaseUrl(raw) {
