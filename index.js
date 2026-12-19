@@ -27,7 +27,7 @@ import {
 } from './bridge-core.js';
 
 const MODULE_NAME = 'luker_agy_bridge';
-const EXT_VERSION = '1.1.0';
+const EXT_VERSION = '1.1.1';
 const LS_CFG_KEY = 'luker_agy_bridge_cfg_v1';
 const LS_CLIENT_ID_KEY = 'luker_agy_bridge_client_id_v1';
 const MAX_LOCAL_LOGS = 250;
@@ -2357,7 +2357,7 @@ function mountSettingsEntry() {
   wrap.innerHTML = `
     <div class="inline-drawer">
       <div class="inline-drawer-toggle inline-drawer-header">
-        <b>Luker × AGY 远控桥接</b>
+        <b>📦 CN的Akria远控桥接</b>
         <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
       </div>
       <div class="inline-drawer-content">
