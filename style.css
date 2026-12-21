@@ -558,3 +558,126 @@ dialog.lab-dialog::backdrop {
   line-height: 1.45;
   word-break: break-word;
 }
+
+
+/* Phone Sync / Full Backup & Clean Replace Card */
+.lab-ps-card {
+  border-color: rgba(167, 139, 250, 0.45);
+  background: linear-gradient(160deg, rgba(79, 70, 229, 0.14), rgba(15, 23, 42, 0.72));
+}
+
+.lab-inline-sync-btn {
+  width: 100%;
+  margin-top: 6px;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(167, 139, 250, 0.55);
+  background: linear-gradient(135deg, rgba(124, 58, 237, 0.34), rgba(37, 99, 235, 0.32));
+  color: #f5f3ff;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+
+.lab-inline-sync-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.lab-ps-subgrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.lab-ps-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.65);
+  border: 1px solid rgba(167, 139, 250, 0.48);
+  font-size: 12px;
+  line-height: 1.48;
+  color: #e2e8f0;
+}
+
+.lab-ps-preview-title {
+  font-weight: 700;
+  color: #ddd6fe;
+}
+
+.lab-ps-preview ul {
+  margin: 2px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lab-ps-preview code {
+  font-size: 11px;
+  word-break: break-all;
+  color: #bae6fd;
+}
+
+.lab-ps-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.lab-ps-step {
+  display: grid;
+  grid-template-columns: 16px auto 1fr;
+  gap: 6px;
+  align-items: center;
+  font-size: 11.5px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.lab-ps-step.is-running {
+  background: rgba(56, 189, 248, 0.14);
+}
+
+.lab-ps-step.is-done {
+  color: #86efac;
+}
+
+.lab-ps-step.is-failed {
+  background: rgba(239, 68, 68, 0.16);
+  color: #fca5a5;
+}
+
+.lab-ps-step-detail {
+  text-align: right;
+  opacity: 0.82;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lab-ps-log {
+  margin: 2px 0 0;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(2, 6, 23, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #cbd5e1;
+  max-height: 110px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

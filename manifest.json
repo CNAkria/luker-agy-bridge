@@ -6,7 +6,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "CNAkria",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "homePage": "https://github.com/CNAkria/luker-agy-bridge",
   "auto_update": true,
   "minimum_client_version": "1.18.0",

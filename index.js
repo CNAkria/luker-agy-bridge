@@ -27,9 +27,11 @@ import {
 } from './bridge-core.js';
 
 const MODULE_NAME = 'luker_agy_bridge';
-const EXT_VERSION = '1.1.1';
+const EXT_VERSION = '1.2.0';
 const LS_CFG_KEY = 'luker_agy_bridge_cfg_v1';
 const LS_CLIENT_ID_KEY = 'luker_agy_bridge_client_id_v1';
+const LS_PSYNC_REBUILD_KEY = 'luker_agy_psync_rebuild_v1';
+const LS_PSYNC_SKIP_KEY = 'luker_agy_psync_skip_preview_v1';
 const MAX_LOCAL_LOGS = 250;
 const MAX_ACTIVITY_ITEMS = 40;
 
@@ -78,6 +80,30 @@ let sigeaProgress = {
   importedName: '',
   importedChid: -1,
 };
+
+function readBoolPref(key, fallback) {
+  try {
+    const v = localStorage.getItem(key);
+    if (v === '1') return true;
+    if (v === '0') return false;
+  } catch {}
+  return fallback;
+}
+
+function writeBoolPref(key, val) {
+  try {
+    localStorage.setItem(key, val ? '1' : '0');
+  } catch {}
+}
+
+let phoneSyncJob = null;
+let phoneSyncPreview = null;
+let phoneSyncPreviewing = false;
+let phoneSyncStarting = false;
+let phoneSyncRebuildIfChanged = readBoolPref(LS_PSYNC_REBUILD_KEY, true);
+let phoneSyncSkipPreview = readBoolPref(LS_PSYNC_SKIP_KEY, false);
+let phoneSyncPollTimer = null;
+let lastNotifiedPsyncJobId = '';
 
 const logRing = [];
 const activityRing = [];
@@ -1574,6 +1600,161 @@ function clearTimers() {
     clearTimeout(pongWatchTimer);
     pongWatchTimer = null;
   }
+  if (phoneSyncPollTimer) {
+    clearInterval(phoneSyncPollTimer);
+    phoneSyncPollTimer = null;
+  }
+}
+
+function psyncModeLabel(mode) {
+  if (mode === 'backup') return '仅全量备份与归档';
+  if (mode === 'migrate') return '仅迁移旧卡聊天';
+  if (mode === 'cleanup') return '仅安全清理手机冗余';
+  return '一键备份换新';
+}
+
+function applyIncomingPhoneSyncJob(job, { toastOnComplete = true } = {}) {
+  if (!job || typeof job !== 'object') return;
+  const prevStatus = phoneSyncJob?.status;
+  phoneSyncJob = job;
+
+  if (job.status === 'running') {
+    startPhoneSyncJobPolling();
+  } else {
+    if (phoneSyncPollTimer) {
+      clearInterval(phoneSyncPollTimer);
+      phoneSyncPollTimer = null;
+    }
+    if (toastOnComplete && job.jobId && job.jobId !== lastNotifiedPsyncJobId) {
+      if (job.status === 'done' && (prevStatus === 'running' || Date.now() - Date.parse(job.finishedAt || 0) < 45000)) {
+        lastNotifiedPsyncJobId = job.jobId;
+        const v = job.result?.cleanup?.postReloadVerification;
+        const desc = v
+          ? `手机现余 ${v.remainingCharactersCount} 卡 / ${v.remainingWorldbooksCount} 书 / ${v.remainingPresetsCount} 预设`
+          : '已安全落盘电脑冷备与归档库';
+        pushActivity(`手机同步完成 (${psyncModeLabel(job.mode)})`, desc);
+        globalThis.toastr?.success?.(desc, `${psyncModeLabel(job.mode)}完成`);
+      } else if (job.status === 'error' && prevStatus === 'running') {
+        lastNotifiedPsyncJobId = job.jobId;
+        pushActivity(`手机同步中止 (${psyncModeLabel(job.mode)})`, job.error || '', false);
+        globalThis.toastr?.error?.(job.error || '同步失败', `${psyncModeLabel(job.mode)}中止`);
+      }
+    }
+  }
+  refreshUiState();
+}
+
+function startPhoneSyncJobPolling() {
+  if (phoneSyncPollTimer) return;
+  phoneSyncPollTimer = setInterval(async () => {
+    if (!phoneSyncJob || phoneSyncJob.status !== 'running') {
+      clearInterval(phoneSyncPollTimer);
+      phoneSyncPollTimer = null;
+      return;
+    }
+    try {
+      const { baseUrl, token } = await ensureBridgeHttpReady();
+      const fetcher = origWindowFetch || window.fetch.bind(window);
+      const resp = await fetcher(`${baseUrl}/api/sigea/phone-sync/job`, {
+        headers: { 'X-Bridge-Token': token },
+        cache: 'no-store',
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.ok && data.job) {
+        applyIncomingPhoneSyncJob(data.job);
+      }
+    } catch {}
+  }, 2200);
+}
+
+async function previewPhoneSyncFromMobile(mode = 'full') {
+  if (phoneSyncPreviewing || phoneSyncStarting || phoneSyncJob?.status === 'running') return;
+  phoneSyncPreviewing = true;
+  phoneSyncPreview = null;
+  refreshUiState();
+  try {
+    const { baseUrl, token } = await ensureBridgeHttpReady();
+    const fetcher = origWindowFetch || window.fetch.bind(window);
+    const resp = await fetcher(`${baseUrl}/api/sigea/phone-sync/preview`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Bridge-Token': token,
+      },
+      body: JSON.stringify({
+        clientId: getOrCreateClientId(),
+        mode,
+        rebuildIfChanged: phoneSyncRebuildIfChanged,
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(
+        resp.status === 404
+          ? '电脑端桥接服务仍是旧版本，请重启电脑端 luker-agy-bridge'
+          : data.error || `预检失败 (HTTP ${resp.status})`
+      );
+    }
+    phoneSyncPreview = data;
+    pushActivity('生成手机同步预检', psyncModeLabel(mode));
+  } catch (err) {
+    const msg = err?.message || String(err);
+    pushActivity('手机同步预检失败', msg, false);
+    globalThis.toastr?.error?.(msg, '预检失败');
+  } finally {
+    phoneSyncPreviewing = false;
+    refreshUiState();
+  }
+}
+
+async function startPhoneSyncFromMobile(mode = 'full') {
+  if (phoneSyncStarting || phoneSyncJob?.status === 'running') return;
+  phoneSyncStarting = true;
+  phoneSyncPreview = null;
+  refreshUiState();
+  try {
+    const { baseUrl, token } = await ensureBridgeHttpReady();
+    const fetcher = origWindowFetch || window.fetch.bind(window);
+    const resp = await fetcher(`${baseUrl}/api/sigea/phone-sync/start`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Bridge-Token': token,
+      },
+      body: JSON.stringify({
+        clientId: getOrCreateClientId(),
+        mode,
+        rebuildIfChanged: phoneSyncRebuildIfChanged,
+        format: 'charx',
+      }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.ok) {
+      throw new Error(
+        resp.status === 404
+          ? '电脑端桥接服务仍是旧版本，请重启电脑端 luker-agy-bridge'
+          : data.error || `启动失败 (HTTP ${resp.status})`
+      );
+    }
+    pushActivity(`启动${psyncModeLabel(mode)}`, '请保持 Luker 前台亮屏');
+    applyIncomingPhoneSyncJob(data.job, { toastOnComplete: false });
+    globalThis.toastr?.info?.('已开始在电脑端编排执行，请保持手机 Luker 前台亮屏', psyncModeLabel(mode));
+  } catch (err) {
+    const msg = err?.message || String(err);
+    pushActivity('启动手机同步失败', msg, false);
+    globalThis.toastr?.error?.(msg, '启动失败');
+  } finally {
+    phoneSyncStarting = false;
+    refreshUiState();
+  }
+}
+
+async function triggerPhoneSyncAction(mode = 'full') {
+  if (mode === 'backup' || phoneSyncSkipPreview) {
+    await startPhoneSyncFromMobile(mode);
+  } else {
+    await previewPhoneSyncFromMobile(mode);
+  }
 }
 
 function disconnectSocket(isManual = false) {
@@ -1730,8 +1911,18 @@ async function connectBridge() {
           sigeaStatus = { ...(sigeaStatus || {}), ...msg.sigea };
           sigeaStatusError = '';
         }
+        if (msg.phoneSync?.currentJob || msg.phoneSync?.lastJob) {
+          applyIncomingPhoneSyncJob(msg.phoneSync.currentJob || msg.phoneSync.lastJob, { toastOnComplete: true });
+        }
         refreshUiState();
         fetchSigeaStatus({ silent: true }).catch(() => {});
+        return;
+      }
+
+      if (msg.type === 'phone_sync_update') {
+        if (msg.job && typeof msg.job === 'object') {
+          applyIncomingPhoneSyncJob(msg.job, { toastOnComplete: true });
+        }
         return;
       }
 
@@ -1886,6 +2077,69 @@ function renderSigeaMetaHtml() {
   `;
 }
 
+function renderPhoneSyncPreviewHtml() {
+  const pv = phoneSyncPreview;
+  if (!pv) return '';
+  const keepItems = (pv.plan?.keepCards || [])
+    .map((c) => `<li><code>${escapeHtml(c.avatar)}</code>（${escapeHtml(c.note || '')}）</li>`)
+    .join('');
+  const otherItems = (pv.plan?.archiveOtherCards || []).length > 0
+    ? pv.plan.archiveOtherCards.map((c) => `<li><code>${escapeHtml(c.avatar)}</code> · ${c.chatCount} 聊</li>`).join('')
+    : '<li style="opacity:0.7;">无其他非 Sigea 角色卡</li>';
+  const warns = (pv.warnings || [])
+    .map((w) => `<div style="color:#fde68a;">⚠️ ${escapeHtml(w)}</div>`)
+    .join('');
+  return `
+    <div class="lab-ps-preview">
+      <div class="lab-ps-preview-title">📋 预检清单 · ${escapeHtml(psyncModeLabel(pv.mode))}</div>
+      ${warns}
+      <div><b>最终保留在手机（仅 2 张卡 + 最新配套）：</b><ul>${keepItems}</ul></div>
+      <div><b>备份更新进电脑归档库的其他卡 (${pv.plan?.archiveOtherCards?.length || 0} 张)：</b><ul>${otherItems}</ul></div>
+      <div>
+        新版策略：<b>${escapeHtml(pv.pcPackage?.willRebuild ? `现打 ${pv.pcPackage.targetPrefix}` : pv.pcPackage?.willPushNewCard ? `直推 ${pv.pcPackage.targetPrefix}` : '已装最新')}</b>
+        · 迁聊：<b>${pv.plan?.migrateSourceSigeaCards?.length || 0} 卡 / ${pv.plan?.migrateSourceChatsCount || 0} 聊</b>
+      </div>
+      <div>
+        验妥后清理：<b>${pv.plan?.deleteCardsCount || 0} 卡</b> · <b>${pv.plan?.deleteWorldbooksEstimate || 0} 书</b> · <b>${pv.plan?.deletePresetsEstimate || 0} 预设</b>
+      </div>
+      <div class="lab-btn-bar">
+        <button id="lab-ps-confirm-btn" type="button" class="lab-btn lab-btn-primary" style="flex:1;">✓ 确认执行</button>
+        <button id="lab-ps-cancel-btn" type="button" class="lab-btn">取消</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderPhoneSyncProgressHtml() {
+  const job = phoneSyncJob;
+  if (!job) return '';
+  const tone = job.status === 'done' ? 'ok' : job.status === 'error' ? 'err' : 'info';
+  const pct = Math.max(0, Math.min(100, Number(job.percent) || 0));
+  const stepsHtml = (job.steps || [])
+    .map((s) => {
+      const icon = s.status === 'done' ? '✓' : s.status === 'running' ? '⏳' : s.status === 'failed' ? '✕' : '○';
+      return `<div class="lab-ps-step is-${escapeHtml(s.status)}"><span>${icon}</span><span>${escapeHtml(s.label)}</span><span class="lab-ps-step-detail">${escapeHtml(s.detail || '')}</span></div>`;
+    })
+    .join('');
+  const v = job.result?.cleanup?.postReloadVerification;
+  const doneLine =
+    job.status === 'done'
+      ? `<div style="font-weight:600;">${v ? `终态复核：剩余 ${v.remainingCharactersCount} 卡 / ${v.remainingWorldbooksCount} 书 / ${v.remainingPresetsCount} 预设，新版聊天 ${v.targetSigeaChatCount} 条` : '全部步骤已完成并安全落盘电脑'}</div>`
+      : job.error
+        ? `<div>失败原因：${escapeHtml(job.error)}</div>`
+        : '';
+  const tailLogs = (job.logs || []).slice(-6).map((l) => `[${l.ts}] ${l.text}`).join('\n');
+  return `
+    <div class="lab-progress-box is-${tone}">
+      <div><b>${escapeHtml(psyncModeLabel(job.mode))}</b> · ${escapeHtml(job.message || job.status)} (${pct}%)</div>
+      <div class="lab-progress-bar"><div class="lab-progress-fill" style="width:${pct}%"></div></div>
+      ${doneLine}
+      <div class="lab-ps-steps">${stepsHtml}</div>
+      ${tailLogs ? `<pre class="lab-ps-log">${escapeHtml(tailLogs)}</pre>` : ''}
+    </div>
+  `;
+}
+
 function refreshUiState() {
   const badge = getStatusBadgeInfo();
   const isOnline = connState === 'connected' || Boolean(activeHttpUrl && getSettings().token);
@@ -1898,7 +2152,9 @@ function refreshUiState() {
 
   const inlineHint = document.getElementById('lab-inline-hint');
   if (inlineHint) {
-    if (sigeaProgress.visible && sigeaProgress.text) {
+    if (phoneSyncJob?.status === 'running') {
+      inlineHint.textContent = `手机同步中 (${phoneSyncJob.percent || 0}%)：${phoneSyncJob.message || ''}`;
+    } else if (sigeaProgress.visible && sigeaProgress.text) {
       inlineHint.textContent = sigeaProgress.text;
     } else if (connState === 'connected') {
       const latest = sigeaStatus?.latestCharx;
@@ -1909,6 +2165,19 @@ function refreshUiState() {
     } else {
       inlineHint.textContent = lastConnError || '打开设置抽屉粘贴电脑端配对码即可自动连接';
     }
+  }
+
+  const psRunning = phoneSyncJob?.status === 'running';
+  const psBusy = psRunning || phoneSyncPreviewing || phoneSyncStarting;
+
+  const inlineSyncBtn = document.getElementById('lab-inline-phone-sync');
+  if (inlineSyncBtn) {
+    inlineSyncBtn.disabled = psBusy || !isOnline;
+    inlineSyncBtn.textContent = psRunning
+      ? `🔄 备份换新中 (${phoneSyncJob?.percent || 0}%)…`
+      : phoneSyncPreviewing
+        ? '🔍 正在生成预检清单…'
+        : '🔄 一键备份换新（只留最新 Sigea + 塞拉菲娜）';
   }
 
   const inlinePullBtn = document.getElementById('lab-inline-pull-sigea');
@@ -1993,6 +2262,42 @@ function refreshUiState() {
         }
       }
     }
+  }
+
+  const psFullBtn = document.getElementById('lab-ps-full-btn');
+  const psBackupBtn = document.getElementById('lab-ps-backup-btn');
+  const psMigrateBtn = document.getElementById('lab-ps-migrate-btn');
+  const psCleanupBtn = document.getElementById('lab-ps-cleanup-btn');
+  if (psFullBtn) {
+    psFullBtn.disabled = psBusy || !isOnline;
+    psFullBtn.textContent = phoneSyncPreviewing
+      ? '🔍 正在生成手机预检清单…'
+      : psRunning
+        ? `⏳ 同步执行中 (${phoneSyncJob?.percent || 0}%)…`
+        : phoneSyncSkipPreview
+          ? '🚀 直接一键备份换新'
+          : '🚀 一键备份换新（先看预检）';
+  }
+  if (psBackupBtn) psBackupBtn.disabled = psBusy || !isOnline;
+  if (psMigrateBtn) psMigrateBtn.disabled = psBusy || !isOnline;
+  if (psCleanupBtn) psCleanupBtn.disabled = psBusy || !isOnline;
+
+  const psPreviewSlot = document.getElementById('lab-ps-preview-slot');
+  if (psPreviewSlot) {
+    psPreviewSlot.innerHTML = renderPhoneSyncPreviewHtml();
+    psPreviewSlot.querySelector('#lab-ps-confirm-btn')?.addEventListener('click', () => {
+      const mode = phoneSyncPreview?.mode || 'full';
+      startPhoneSyncFromMobile(mode).catch(() => {});
+    });
+    psPreviewSlot.querySelector('#lab-ps-cancel-btn')?.addEventListener('click', () => {
+      phoneSyncPreview = null;
+      refreshUiState();
+    });
+  }
+
+  const psProgressSlot = document.getElementById('lab-ps-progress-slot');
+  if (psProgressSlot) {
+    psProgressSlot.innerHTML = renderPhoneSyncProgressHtml();
   }
 
   const cloudInfo = document.getElementById('lab-cloud-status');
@@ -2116,6 +2421,27 @@ function openBridgeDrawer() {
             <span>附带该角色卡的全部聊天记录（经 GZIP 压缩直传电脑）</span>
           </label>
           <button id="lab-sigea-upload-btn" type="button" class="lab-btn lab-btn-success">📤 一键打包当前卡上传电脑</button>
+        </section>
+
+        <section class="lab-card lab-ps-card" id="lab-ps-card-section">
+          <div class="lab-card-title">🔄 手机一键备份换新与精简清理</div>
+          <div class="lab-desc">全量冷备并把其他卡/独立书/预设更新进电脑归档库 ➔ 推最新 Sigea ➔ 迁全部聊天 ➔ 100% 校验后清理手机冗余（只留最新 Sigea + 主页展示卡塞拉菲娜）。</div>
+          <label class="lab-switch">
+            <input id="lab-ps-sw-rebuild" type="checkbox" ${phoneSyncRebuildIfChanged ? 'checked' : ''} />
+            <span>电脑源码有改动时自动先重新打包</span>
+          </label>
+          <label class="lab-switch">
+            <input id="lab-ps-sw-skip" type="checkbox" ${phoneSyncSkipPreview ? 'checked' : ''} />
+            <span>跳过预检清单直接一键执行</span>
+          </label>
+          <button id="lab-ps-full-btn" type="button" class="lab-btn lab-btn-accent">🚀 一键备份换新（先看预检）</button>
+          <div class="lab-ps-subgrid">
+            <button id="lab-ps-backup-btn" type="button" class="lab-quick-btn">💾 仅全量备份</button>
+            <button id="lab-ps-migrate-btn" type="button" class="lab-quick-btn">💬 仅迁聊新版</button>
+            <button id="lab-ps-cleanup-btn" type="button" class="lab-quick-btn lab-btn-danger">🧹 仅安全清理</button>
+          </div>
+          <div id="lab-ps-preview-slot"></div>
+          <div id="lab-ps-progress-slot"></div>
         </section>
 
         <section class="lab-card">
@@ -2253,8 +2579,44 @@ function openBridgeDrawer() {
     packAndUploadPhoneCapsule({ avatar: selectedAv, includeChats: incChats }).catch(() => {});
   });
 
+  // Phone Sync / Full Backup & Clean Replace Controls
+  dlg.querySelector('#lab-ps-sw-rebuild')?.addEventListener('change', (ev) => {
+    phoneSyncRebuildIfChanged = Boolean(ev.target.checked);
+    writeBoolPref(LS_PSYNC_REBUILD_KEY, phoneSyncRebuildIfChanged);
+  });
+  dlg.querySelector('#lab-ps-sw-skip')?.addEventListener('change', (ev) => {
+    phoneSyncSkipPreview = Boolean(ev.target.checked);
+    writeBoolPref(LS_PSYNC_SKIP_KEY, phoneSyncSkipPreview);
+    refreshUiState();
+  });
+  dlg.querySelector('#lab-ps-full-btn')?.addEventListener('click', () => {
+    triggerPhoneSyncAction('full').catch(() => {});
+  });
+  dlg.querySelector('#lab-ps-backup-btn')?.addEventListener('click', () => {
+    triggerPhoneSyncAction('backup').catch(() => {});
+  });
+  dlg.querySelector('#lab-ps-migrate-btn')?.addEventListener('click', () => {
+    triggerPhoneSyncAction('migrate').catch(() => {});
+  });
+  dlg.querySelector('#lab-ps-cleanup-btn')?.addEventListener('click', () => {
+    triggerPhoneSyncAction('cleanup').catch(() => {});
+  });
+
   if (connState === 'connected') {
     fetchSigeaStatus({ silent: true }).catch(() => {});
+    ensureBridgeHttpReady()
+      .then(({ baseUrl, token }) => {
+        const fetcher = origWindowFetch || window.fetch.bind(window);
+        return fetcher(`${baseUrl}/api/sigea/phone-sync/job`, {
+          headers: { 'X-Bridge-Token': token },
+          cache: 'no-store',
+        });
+      })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.ok && d.job) applyIncomingPhoneSyncJob(d.job, { toastOnComplete: false });
+      })
+      .catch(() => {});
   }
 
   dlg.querySelector('#lab-pair-apply')?.addEventListener('click', () => {
@@ -2370,6 +2732,7 @@ function mountSettingsEntry() {
           <button id="lab-inline-build-sigea" type="button" class="lab-quick-btn lab-quick-btn-accent">⚡ 现打并拉</button>
           <button id="lab-inline-upload-sigea" type="button" class="lab-quick-btn lab-quick-btn-upload">📤 打包上传</button>
         </div>
+        <button id="lab-inline-phone-sync" type="button" class="lab-inline-sync-btn">🔄 一键备份换新（只留最新 Sigea + 塞拉菲娜）</button>
         <div id="lab-inline-hint" class="lab-inline-hint">正在初始化…</div>
       </div>
     </div>
@@ -2392,6 +2755,13 @@ function mountSettingsEntry() {
   });
   bindInline('#lab-inline-upload-sigea', () => {
     packAndUploadPhoneCapsule({ includeChats: uploadIncludeChats }).catch(() => {});
+  });
+  bindInline('#lab-inline-phone-sync', () => {
+    openBridgeDrawer();
+    setTimeout(() => {
+      document.getElementById('lab-ps-card-section')?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+      triggerPhoneSyncAction('full').catch(() => {});
+    }, 60);
   });
   refreshUiState();
 }
@@ -2420,12 +2790,15 @@ function registerSlashCommand() {
             buildAndPullSigeaPackage({ format: 'charx' }).catch(() => {});
           } else if (arg === 'upload') {
             packAndUploadPhoneCapsule({ includeChats: true }).catch(() => {});
+          } else if (arg === 'sync' || arg === 'clean') {
+            openBridgeDrawer();
+            setTimeout(() => triggerPhoneSyncAction('full').catch(() => {}), 60);
           } else {
             openBridgeDrawer();
           }
           return '';
         },
-        helpString: '打开或控制 Luker × AGY 桥接中心（/ab | /ab pull | /ab pack | /ab upload | /ab reconnect | /ab disconnect）',
+        helpString: '打开或控制 Luker × AGY 桥接中心（/ab | /ab sync | /ab pull | /ab pack | /ab upload | /ab reconnect | /ab disconnect）',
       })
     );
   } catch {}
@@ -2490,6 +2863,8 @@ function activateRuntime() {
     pullLatestSigea: (opts) => pullLatestSigeaPackage(opts),
     buildAndPullSigea: (opts) => buildAndPullSigeaPackage(opts),
     packAndUploadCapsule: (opts) => packAndUploadPhoneCapsule(opts),
+    previewPhoneSync: (mode) => previewPhoneSyncFromMobile(mode),
+    startPhoneSync: (mode) => startPhoneSyncFromMobile(mode),
     refreshSigeaStatus: () => fetchSigeaStatus({ silent: false }),
     reconnect: () => {
       disconnectSocket(false);
